@@ -1,43 +1,41 @@
-# Y86-64 Simulator (Python 框架)
+# Y86-64 Simulator
 
-## 简介
+复旦大学《计算机系统基础》课程项目：基于 Python 实现顺序执行（SEQ）的 Y86-64 处理器模拟器，完整支持取指（`fetch`）、译码（`decode`）、执行（`execute`）、访存（`memory_stage`）、写回（`write_back`）与更新 PC（`update_pc`）六个阶段。
 
-在本实验中，你将实现一个 Y86-64 指令集 CPU 模拟器。此仓库中，我们在 `cpu.py` 中已经为你搭建好了文件解析器（Parser）和主循环骨架。你的任务是补全各个执行阶段的核心数据通路逻辑。
+## 目录结构
 
-```bash
+```text
 .
 ├─ test/           # 测试指令文件 (.yo 机器码文件)
 ├─ answer/         # 指令执行的标准结果快照 (.json)
-├─ test.py         # 自动化评测脚本：运行模拟器 + 严格比对结果
-└─ cpu.py          # 你需要完善的模拟器源代码
+├─ test.py         # 自动化评测脚本：运行模拟器并比对结果
+└─ cpu.py          # Y86-64 顺序处理器模拟器实现
 ```
 
-## 测试方法
+## 运行与测试
 
-请确保在 Python 3 环境下运行。使用以下命令进行自动化测试与评分：
+运行全部自动化测试用例：
 
 ```bash
-python test.py --bin "python cpu.py"
+python3 test.py --bin "python3 cpu.py"
 ```
 
-如果你只想测试单个文件以观察输出格式，可以使用标准输入重定向：
+单文件标准评测输出（从标准输入读取 `.yo` 机器码，向标准输出打印每周期状态快照 JSON）：
+
 ```bash
-python cpu.py < test/abs-asum-cmov.yo
+python3 cpu.py < test/asumr.yo
 ```
 
----
+单步轨迹与控制流演示模式（指定 `.yo` 文件路径，按周期输出汇编指令、跳转方向与寄存器变化）：
 
-## 实验任务
+```bash
+python3 cpu.py test/asumr.yo
+```
 
-为了通过所有测试用例，你需要在 `cpu.py` 相应的 `TODO` 处实现以下 Y86-64 核心指令集的逻辑：
+## 支持指令集
 
-- **数据传送指令**：`irmovq`, `rrmovq`, `mrmovq`, `rmmovq`
-- **条件传送指令**：`cmovXX` (包括 `cmovle`, `cmovl`, `cmove`, `cmovne`, `cmovge`, `cmovg`)
-- **算术与逻辑运算指令 (`OPq`)**：`addq`, `subq`, `andq`, `xorq`（需正确更新 `ZF`, `SF`, `OF` 条件码）
-- **分支与跳转指令**：`jmp` (无条件跳转) 以及 `jXX` (条件跳转，如 `je`, `jne`, `jle` 等)
-- **函数调用与栈操作**：`pushq`, `popq`, `call`, `ret`
 - **系统控制**：`halt`, `nop`
-
-完成后请把仓库链接提交至 E-Learning 平台。
-
-你需要另行准备用于汇报的演示文稿，并单独提交到 E-Learning 平台的另一个作业上。
+- **数据传送与条件传送**：`rrmovq`, `cmovle`, `cmovl`, `cmove`, `cmovne`, `cmovge`, `cmovg`, `irmovq`, `rmmovq`, `mrmovq`
+- **算术与逻辑运算 (`OPq`)**：`addq`, `subq`, `andq`, `xorq`（维护 `ZF`, `SF`, `OF` 条件码）
+- **控制流转移与过程调用**：`jmp`, `jle`, `jl`, `je`, `jne`, `jge`, `jg`, `call`, `ret`
+- **栈操作**：`pushq`, `popq`（遵循 CS:APP `%rsp` 压栈/弹栈边界语义与 `ADR`/`INS`/`HLT` 异常规范）

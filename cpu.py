@@ -2,7 +2,7 @@ import sys
 import json
 import struct
 
-# --- 常量定义 ---
+# --- 状态码、寄存器编号与指令操作码 ---
 AOK, HLT, ADR, INS = 1, 2, 3, 4
 
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = 0, 1, 2, 3, 4, 5, 6, 7
@@ -12,23 +12,39 @@ I_HALT, I_NOP, I_RRMOVQ, I_IRMOVQ = 0, 1, 2, 3
 I_RMMOVQ, I_MRMOVQ, I_ALU, I_JMP = 4, 5, 6, 7
 I_CALL, I_RET, I_PUSHQ, I_POPQ = 8, 9, 10, 11
 
+# 与教材命名对齐的别名（2 含 cmovXX，6 即 OPq，7 含全部 jXX）
+I_CMOV = I_RRMOVQ
+I_OPQ = I_ALU
+I_JXX = I_JMP
+
+# 四种共用栈通路 (%rsp ∓ 8) 的复合指令
+STACK_OPS = (I_PUSHQ, I_POPQ, I_CALL, I_RET)
+
+# OPq 子功能码 (ifun: 0..3)
+OP_ADD, OP_SUB, OP_AND, OP_XOR = 0, 1, 2, 3
+
+# cmovXX / jXX 条件子功能码 (ifun: 0..6)
+COND_ALWAYS, COND_LE, COND_L, COND_E, COND_NE, COND_GE, COND_G = 0, 1, 2, 3, 4, 5, 6
+
+
 class Y86Simulator:
     def __init__(self, mem_size=8192):
         self.REG_NAMES = {
             0: "rax", 1: "rcx", 2: "rdx", 3: "rbx", 4: "rsp", 5: "rbp", 6: "rsi", 7: "rdi",
             8: "r8", 9: "r9", 10: "r10", 11: "r11", 12: "r12", 13: "r13", 14: "r14"
         }
+        # 跨周期保存的 5 项 ISA 状态
         self.mem_size = mem_size
         self.memory = bytearray(mem_size)
         self.PC = 0
         self.STAT = AOK
-        
+
         self.REG = {i: 0 for i in range(15)}
-        self.REG[RNONE] = 0 
-        
+        self.REG[RNONE] = 0  # 空寄存器编号 15 固定为 0，便于未用读端口直接读出 0
+
         self.CC = {"ZF": 1, "SF": 0, "OF": 0}
-        
-        # CPU 内部暂存器 / 数据通路状态变量 (用于在多周期状态机的各阶段间传递当前指令的数据)
+
+        # 单周期内各阶段之间传递的连线信号
         self.icode = I_NOP
         self.ifun = 0
         self.rA = RNONE
@@ -44,178 +60,275 @@ class Y86Simulator:
         self.trace = []
 
     # ---------------- 辅助方法 ----------------
-    def to_signed64(self, val):
-        """将无符号 64 位整数截断并转换为有符号补码整数"""
-        val = val & 0xFFFFFFFFFFFFFFFF
-        if val & 0x8000000000000000:
-            val -= 0x10000000000000000
-        return val
-    
+    def uint64(self, val):
+        """截断保留低 64 位无符号整数"""
+        return val & 0xFFFFFFFFFFFFFFFF
+
     def sign_extend(self, val, bits=64):
-        """将指定位数的无符号整数转换为补码有符号整数"""
+        """按补码定义还原有符号数（最高位符号位权重为 -2^63）"""
         sign_bit = 1 << (bits - 1)
         return (val & (sign_bit - 1)) - (val & sign_bit)
-    
-    def uint64(self, val):
-        """将数值截断为 64 位无符号整数"""
-        return val & 0xFFFFFFFFFFFFFFFF
-        
+
+    def to_signed64(self, val):
+        """截断至 64 位并转为 Python 有符号整数"""
+        return self.sign_extend(self.uint64(val), 64)
+
     def read_mem(self, addr, size):
-        """从指定内存地址读取指定字节数的数据，若地址越界则触发 ADR 异常"""
+        """按小端序读取 1 或 8 字节内存，越界则触发 ADR"""
         if addr < 0 or addr + size > self.mem_size:
             self.STAT = ADR
             return 0
-        data = self.memory[addr : addr+size]
+        data = self.memory[addr:addr + size]
         if size == 1:
             return data[0]
-        elif size == 8:
+        if size == 8:
             return struct.unpack('<Q', data)[0]
         return 0
 
     def write_mem(self, addr, size, val):
-        """将数据写入指定的内存地址，若地址越界则触发 ADR 异常"""
+        """按 8 字节小端序写入内存，越界则触发 ADR 并拦截写入"""
         if addr < 0 or addr + size > self.mem_size:
             self.STAT = ADR
             return
         if size == 8:
-            self.memory[addr : addr+size] = struct.pack('<Q', self.uint64(val))
-            
+            self.memory[addr:addr + size] = struct.pack('<Q', self.uint64(val))
+
     def check_cond(self, ifun):
-        """根据当前条件码寄存器，判断跳转或条件传送是否满足"""
+        """根据条件码 CC 判断跳转或条件传送是否成立"""
         zf, sf, of = self.CC["ZF"], self.CC["SF"], self.CC["OF"]
-        if ifun == 0: return True                  
-        if ifun == 1: return (sf ^ of) | zf        
-        if ifun == 2: return sf ^ of               
-        if ifun == 3: return zf                    
-        if ifun == 4: return not zf                
-        if ifun == 5: return not (sf ^ of)         
-        if ifun == 6: return not (sf ^ of) and not zf 
+        less = bool(sf ^ of)   # 有符号小于 (<)：溢出时 SF 符号反转，故与 OF 异或
+        equal = bool(zf)       # 等于 (==)
+
+        if ifun == COND_ALWAYS: return True
+        if ifun == COND_LE:     return less or equal
+        if ifun == COND_L:      return less
+        if ifun == COND_E:      return equal
+        if ifun == COND_NE:     return not equal
+        if ifun == COND_GE:     return not less
+        if ifun == COND_G:      return (not less) and (not equal)
         return False
 
-    # ---------------- 核心 FSM 逻辑 (需实现) ----------------
-    
+    # ---------------- SEQ 六阶段数据通路 ----------------
     def fetch(self):
-        """
-        取指阶段 (Fetch)
-        任务:
-        1. 从 self.PC 指向的内存地址读取指令字节 (icode 和 ifun)。
-           如果内存地址非法，将 self.STAT 置为 ADR 并 return。
-        2. 验证 icode 的合法性。如果不属于标准指令集，将 self.STAT 置为 INS 并 return。
-           如果遇到 halt 指令，将 self.STAT 置为 HLT 并 return。
-        3. 根据 icode 判断该指令是否需要寄存器指示符字节 (need_reg) 和 8 字节常数 (need_valC)。
-        4. 如果 need_reg，读取寄存器指示符并分别赋值给 self.rA 和 self.rB。
-        5. 如果 need_valC，读取 8 字节常数赋值给 self.valC。
-        6. 计算出下一条指令的地址，并赋值给 self.valP。
-        
-        提示: 使用 read_mem(addr, size) 读取内存。注意更新地址偏移量。
-        """
+        """1. 取指阶段：拆解指令字节与常数，校验编码合法性，计算顺序地址 valP"""
         if self.PC < 0 or self.PC >= self.mem_size:
             self.STAT = ADR
             return
-            
+
         byte0 = self.read_mem(self.PC, 1)
-        if self.STAT != AOK: return
-        
-        # 已经为你提取出了当前指令的操作码，请保留下方两条赋值，继续向下实现
+        if self.STAT != AOK:
+            return
+
+        # 首字节高 4 位为 icode，低 4 位为 ifun
         self.icode = byte0 >> 4
         self.ifun = byte0 & 0x0F
-        
-        # TODO: 请在此处实现取指阶段的完整逻辑
-        pass
+
+        # 校验操作码与子功能码范围
+        if not (I_HALT <= self.icode <= I_POPQ):
+            self.STAT = INS
+            return
+        if self.icode in (I_CMOV, I_JXX):
+            valid_ifun = (COND_ALWAYS <= self.ifun <= COND_G)
+        elif self.icode == I_OPQ:
+            valid_ifun = (OP_ADD <= self.ifun <= OP_XOR)
+        else:
+            valid_ifun = (self.ifun == 0)
+        if not valid_ifun:
+            self.STAT = INS
+            return
+
+        if self.icode == I_HALT:
+            self.STAT = HLT
+            return
+
+        has_reg_byte = self.icode in (
+            I_CMOV, I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_OPQ, I_PUSHQ, I_POPQ
+        )
+        has_valC_bytes = self.icode in (
+            I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_JXX, I_CALL
+        )
+
+        self.rA = RNONE
+        self.rB = RNONE
+        self.valC = 0
+        cursor = self.PC + 1  # 取指游标，随指令字段向后推进
+
+        if has_reg_byte:
+            reg_byte = self.read_mem(cursor, 1)
+            if self.STAT != AOK:
+                return
+            self.rA = reg_byte >> 4
+            self.rB = reg_byte & 0x0F
+
+            # 校验寄存器槽位合法性（rmmovq/mrmovq 允许 rB=RNONE 支持无基址寻址）
+            if self.icode == I_IRMOVQ and (self.rA != RNONE or self.rB == RNONE):
+                self.STAT = INS
+                return
+            if self.icode in (I_PUSHQ, I_POPQ) and (self.rA == RNONE or self.rB != RNONE):
+                self.STAT = INS
+                return
+            if self.icode in (I_CMOV, I_OPQ) and (self.rA == RNONE or self.rB == RNONE):
+                self.STAT = INS
+                return
+            if self.icode in (I_RMMOVQ, I_MRMOVQ) and self.rA == RNONE:
+                self.STAT = INS
+                return
+            cursor += 1
+
+        if has_valC_bytes:
+            self.valC = self.read_mem(cursor, 8)
+            if self.STAT != AOK:
+                return
+            cursor += 8
+
+        self.valP = cursor
 
     def decode(self):
-        """
-        译码阶段 (Decode)
-        任务:
-        1. 根据 self.icode 判断需要读取哪些寄存器，设置 srcA 和 srcB。
-           注意：某些指令（如 pushq, popq, call, ret）隐式使用 %rsp 作为源操作数，需特殊处理。
-        2. 从寄存器文件 (self.REG) 中读取 srcA 和 srcB 的值，分别赋值给 self.valA 和 self.valB。
-           如果 src 不存在 (RNONE)，则读取值为 0。
-        """
+        """2. 译码阶段：选择读端口 srcA、srcB，从寄存器堆读出 valA、valB"""
         srcA = RNONE
         srcB = RNONE
-        
-        # TODO: 请在此处实现译码阶段的完整逻辑，正确设置 srcA 和 srcB，并读取赋值给 valA 和 valB
-        pass
+
+        if self.icode in (I_CMOV, I_RMMOVQ, I_OPQ, I_PUSHQ):
+            srcA = self.rA
+        elif self.icode in (I_POPQ, I_RET):
+            srcA = RSP  # 弹栈先将未加 8 的旧 %rsp 存入 valA 供访存段寻址
+
+        if self.icode in (I_OPQ, I_RMMOVQ, I_MRMOVQ):
+            srcB = self.rB
+        elif self.icode in STACK_OPS:
+            srcB = RSP  # 栈指令与 call/ret 隐式读取 %rsp 送往 ALU 算 ±8
+
+        # 未用端口保持 RNONE(15)，直接从 REG[15] 读出 0
+        self.valA = self.REG[srcA]
+        self.valB = self.REG[srcB]
 
     def execute(self):
-        """
-        执行阶段 (Execute)
-        任务:
-        1. 初始化 self.valE = 0 和 self.Cnd = False。
-        2. 为 ALU 运算准备操作数 aluA 和 aluB。它们的值取决于当前的指令 (self.icode)。
-           例如：算术运算时，aluA 取 valA，aluB 取 valB；
-                 内存访问指令 (rmmovq, mrmovq) 需计算地址，aluA 取 valC，aluB 取 valB。
-                 栈操作时，需进行 +8 或 -8 运算。
-        3. 执行 ALU 逻辑：
-           - 如果是普通地址计算，直接 valE = aluB + aluA (需截断至64位无符号整数，可调用 uint64)。
-           - 如果是 OPq 指令 (I_ALU)，根据 self.ifun 执行相应的加减或位运算，
-             并将结果赋值给 self.valE。
-             * 重要：如果是 OPq 指令，还需根据运算结果正确更新条件码寄存器 self.CC ("ZF", "SF", "OF")。
-               请使用 self.sign_extend() 将无符号数转为有符号数进行带符号运算和溢出判定。
-        4. 条件判断 (针对 jXX 和 cmovXX)：调用 self.check_cond(self.ifun) 获取条件是否成立，赋值给 self.Cnd。
-        """
+        """3. 执行阶段：选择 aluA、aluB 计算 valE；仅 OPq 更新 CC；计算开关 Cnd"""
         self.valE = 0
         self.Cnd = False
-        
+
+        # 选择 ALU 左输入 aluA
         aluA = 0
+        if self.icode in (I_CMOV, I_OPQ):
+            aluA = self.valA
+        elif self.icode in (I_IRMOVQ, I_RMMOVQ, I_MRMOVQ):
+            aluA = self.valC
+        elif self.icode in (I_PUSHQ, I_CALL):
+            aluA = -8
+        elif self.icode in (I_POPQ, I_RET):
+            aluA = 8
+
+        # 选择 ALU 右输入 aluB（片上传送令 aluB=0，借 ALU 算 0+aluA 变成 valE 写回）
         aluB = 0
-        
-        # TODO: 请在此处实现执行阶段的完整逻辑，包含 ALU 运算、条件码更新和分支跳转判定
-        pass
+        if self.icode in (I_OPQ, I_RMMOVQ, I_MRMOVQ) or self.icode in STACK_OPS:
+            aluB = self.valB
+        elif self.icode in (I_CMOV, I_IRMOVQ):
+            aluB = 0
+
+        # 只有 OPq 执行四类运算并改写条件码 CC；其余指令仅做无符号地址/透传加法
+        if self.icode == I_OPQ:
+            signed_a = self.sign_extend(aluA)
+            signed_b = self.sign_extend(aluB)
+
+            if self.ifun == OP_ADD:
+                raw_res = signed_b + signed_a
+            elif self.ifun == OP_SUB:
+                raw_res = signed_b - signed_a  # subq rA, rB 定义为 R[rB] - R[rA]
+            elif self.ifun == OP_AND:
+                raw_res = signed_b & signed_a
+            else:
+                raw_res = signed_b ^ signed_a
+
+            self.valE = self.uint64(raw_res)
+            signed_res = self.sign_extend(self.valE)
+
+            self.CC["ZF"] = int(signed_res == 0)
+            self.CC["SF"] = int(signed_res < 0)
+            if self.ifun == OP_ADD:
+                # 同号相加但结果符号翻转 -> 有符号溢出
+                same_sign = (signed_b < 0) == (signed_a < 0)
+                res_flipped = (signed_res < 0) != (signed_b < 0)
+                self.CC["OF"] = int(same_sign and res_flipped)
+            elif self.ifun == OP_SUB:
+                # 异号相减但结果与被减数 b 符号相反 -> 有符号溢出
+                diff_sign = (signed_b < 0) != (signed_a < 0)
+                res_flipped = (signed_res < 0) != (signed_b < 0)
+                self.CC["OF"] = int(diff_sign and res_flipped)
+            else:
+                self.CC["OF"] = 0
+        else:
+            self.valE = self.uint64(aluB + aluA)
+
+        if self.icode in (I_CMOV, I_JXX):
+            self.Cnd = self.check_cond(self.ifun)
 
     def memory_stage(self):
-        """
-        访存阶段 (Memory)
-        任务:
-        1. 根据指令类型确定内存访问的地址 (addr)。通常为 valE 或 valA。
-        2. 判断是否需要写内存 (I_RMMOVQ, I_PUSHQ, I_CALL)。
-           如果是，调用 self.write_mem(addr, 8, value) 将相应的值写入内存。
-           注意：不同的指令写入内存的数据不同 (例如 PUSHQ 写入 valA，CALL 写入 valP)。
-        3. 判断是否需要读内存 (I_MRMOVQ, I_POPQ, I_RET)。
-           如果是，调用 self.read_mem(addr, 8) 读取 8 字节数据，并赋值给 self.valM。
-        """
+        """4. 访存阶段：选新地址 valE 或旧栈顶 valA，执行 8 字节内存读写"""
         self.valM = 0
-        
-        # TODO: 请在此处实现访存阶段的完整读写逻辑
-        pass
+        mem_addr = 0
+
+        # 压栈与普通访存用新地址 valE；弹栈用译码锁存的旧栈顶 valA
+        if self.icode in (I_RMMOVQ, I_MRMOVQ, I_PUSHQ, I_CALL):
+            mem_addr = self.valE
+        elif self.icode in (I_POPQ, I_RET):
+            mem_addr = self.valA
+
+        if self.icode in (I_RMMOVQ, I_PUSHQ):
+            self.write_mem(mem_addr, 8, self.valA)
+        elif self.icode == I_CALL:
+            self.write_mem(mem_addr, 8, self.valP)  # 压入返回地址 valP
+        elif self.icode in (I_MRMOVQ, I_POPQ, I_RET):
+            self.valM = self.read_mem(mem_addr, 8)
 
     def write_back(self):
-        """
-        写回阶段 (Write Back)
-        任务:
-        1. 确定 valE 的目标寄存器 (dstE)。通常为 rB，栈操作时为 %rsp。
-           注意：如果是 cmovXX，只有当 self.Cnd 为 True 时，才将结果写回。
-        2. 确定 valM 的目标寄存器 (dstM)。通常为 rA。
-        3. 如果目标寄存器不是 RNONE，将对应的值 (valE 或 valM) 写入对应的寄存器。
-           注意：依据 CS:APP Y86-64 异常栈语义，弹栈到 %rsp 时（如 popq %rsp），
-           如果 dstE 和 dstM 同为 %rsp，需确保从内存读出的 valM 能最终覆盖掉运算得出的 valE。
-        """
+        """5. 写回阶段：选择写端口 dstE、dstM，将 valE、valM 写回寄存器堆"""
         dstE = RNONE
         dstM = RNONE
-        
-        # TODO: 请在此处实现寄存器写回的完整逻辑
-        pass
+
+        if self.icode == I_CMOV and self.Cnd:
+            dstE = self.rB
+        elif self.icode in (I_IRMOVQ, I_OPQ):
+            dstE = self.rB
+        elif self.icode in STACK_OPS:
+            dstE = RSP
+
+        if self.icode in (I_MRMOVQ, I_POPQ):
+            dstM = self.rA
+
+        # 拦截 RNONE 保护 REG[15]=0；先写 dstE 后写 dstM（popq %rsp 时 valM 覆盖 valE）
+        if dstE != RNONE:
+            self.REG[dstE] = self.valE
+        if dstM != RNONE:
+            self.REG[dstM] = self.valM
 
     def update_pc(self):
-        """
-        更新 PC 阶段 (Update PC)
-        任务:
-        根据指令类型和条件码决定下一个周期的 PC 值。
-        - call 指令：PC 更新为调用目标 (valC)。
-        - jXX 指令：当条件成立 (Cnd 为真) 时更新为目标地址 (valC)。
-        - ret 指令：PC 更新为从栈中弹出的返回地址 (valM)。
-        - 其它默认情况：PC 顺序更新为下一条指令的地址 (valP)。
-        """
-        # TODO: 请在此处实现 PC 更新逻辑
-        pass
+        """6. 更新 PC 阶段：在跳转目标 valC、弹出地址 valM 与顺序地址 valP 间三选一"""
+        if self.icode == I_CALL or (self.icode == I_JXX and self.Cnd):
+            self.PC = self.valC
+        elif self.icode == I_RET:
+            self.PC = self.valM
+        else:
+            self.PC = self.valP
 
-    # ---------------- JSON 序列化输出 ----------------
+    # ---------------- 主循环、快照导出与加载器 ----------------
+    def step(self):
+        """执行单条指令周期：在取指后与写回后分设异常停机拦截点"""
+        self.fetch()
+        if self.STAT != AOK:
+            return
+        self.decode()
+        self.execute()
+        self.memory_stage()
+        self.write_back()
+        if self.STAT != AOK:  # 访存 ADR 时已完成本周期写回，停在当前 PC 不执行 update_pc
+            return
+        self.update_pc()
+
     def dump_state(self):
-        """将当前状态转存为字典"""
+        """导出当前周期的 5 项 ISA 状态快照"""
         mem_dump = {}
         for addr in range(0, self.mem_size, 8):
-            val = struct.unpack('<q', self.memory[addr:addr+8])[0]
+            val = struct.unpack('<q', self.memory[addr:addr + 8])[0]
             if val != 0:
                 mem_dump[str(addr)] = val
 
@@ -223,52 +336,104 @@ class Y86Simulator:
             "CC": dict(self.CC),
             "MEM": mem_dump,
             "PC": self.PC,
-            "REG": {self.REG_NAMES[k]: self.to_signed64(v) for k, v in sorted(self.REG.items()) if k != RNONE},
+            "REG": {
+                self.REG_NAMES[k]: self.to_signed64(v)
+                for k, v in sorted(self.REG.items())
+                if k != RNONE
+            },
             "STAT": self.STAT
         }
         self.trace.append(state)
 
-    # ---------------- 入口流转 ----------------
     def load_program(self, file_obj):
-        """解析器 Parser"""
+        """加载 .yo 机器码至内存，并记录汇编文本供轨迹演示模式输出"""
+        listing = {}
+        pending_label = {}
         for line in file_obj:
             idx = line.find('|')
             code_part = line[:idx].strip() if idx != -1 else line.strip()
-            if not code_part: continue
-            if ':' in code_part:
-                addr_str, data_str = code_part.split(':', 1)
-                addr_str, data_str = addr_str.strip(), data_str.strip()
-                if addr_str and data_str:
-                    addr = int(addr_str, 16)
-                    data_bytes = bytes.fromhex(data_str)
-                    for i, b in enumerate(data_bytes):
-                        if addr + i < len(self.memory):
-                            self.memory[addr + i] = b
+            asm_part = line[idx + 1:].split('#')[0].strip() if idx != -1 else ""
+            asm_part = " ".join(asm_part.split())
+            if ':' not in code_part:
+                continue
+            addr_str, data_str = code_part.split(':', 1)
+            addr_str, data_str = addr_str.strip(), data_str.strip()
+            if not addr_str:
+                continue
+            addr = int(addr_str, 16)
+            if data_str:
+                data_bytes = bytes.fromhex(data_str)
+                for i, b in enumerate(data_bytes):
+                    if 0 <= addr + i < self.mem_size:
+                        self.memory[addr + i] = b
+                prefix = pending_label.pop(addr, "")
+                listing[addr] = f"{prefix} {asm_part}".strip()
+            elif asm_part.endswith(':'):
+                pending_label[addr] = asm_part
+        return listing
 
     def run(self):
-        """主循环：时钟步进"""
+        """评测模式：循环执行并输出 JSON 状态序列"""
         while self.STAT == AOK:
-            self.fetch()
-            if self.STAT != AOK: 
-                self.dump_state()
-                break
-                
-            self.decode()
-            self.execute()
-            self.memory_stage()
-            
-            self.write_back()
-            
-            if self.STAT != AOK: 
-                self.dump_state()
-                break
-                
-            self.update_pc()
+            self.step()
             self.dump_state()
-            
         print(json.dumps(self.trace, indent=4))
+
+    def run_trace(self, listing):
+        """演示模式：按周期打印指令轨迹、控制流跳转与寄存器变化"""
+        stat_names = {AOK: "AOK", HLT: "HLT", ADR: "ADR", INS: "INS"}
+        print(f"{'Step':>4}  {'PC -> Next':<14}  {'Instruction':<34}  State / Control Flow")
+        print("-" * 88)
+        step_idx = 0
+        while self.STAT == AOK:
+            pc = self.PC
+            asm = listing.get(
+                pc,
+                f".byte 0x{self.memory[pc]:02x}" if 0 <= pc < self.mem_size else "<out-of-bounds>"
+            )
+            prev_reg = dict(self.REG)
+            self.step()
+            step_idx += 1
+
+            notes = []
+            if self.STAT == AOK:
+                if self.icode == I_CALL:
+                    notes.append(f"[call -> 0x{self.PC:03x}]")
+                elif self.icode == I_RET:
+                    notes.append(f"[ret -> 0x{self.PC:03x}]")
+                elif self.icode == I_JXX:
+                    tag = "taken" if self.Cnd else "fall-through"
+                    notes.append(
+                        f"[{tag} -> 0x{self.PC:03x}, ZF={self.CC['ZF']} SF={self.CC['SF']} OF={self.CC['OF']}]"
+                    )
+                elif self.icode == I_CMOV and self.ifun != COND_ALWAYS:
+                    notes.append("[cmov taken]" if self.Cnd else "[cmov skipped]")
+
+            for k, name in self.REG_NAMES.items():
+                if prev_reg[k] != self.REG[k]:
+                    notes.append(f"%{name}=0x{self.REG[k]:x}")
+
+            if self.STAT != AOK:
+                notes.append(f"STAT={stat_names[self.STAT]}")
+
+            arrow = f"0x{pc:03x} -> 0x{self.PC:03x}"
+            print(f"{step_idx:>4}  {arrow:<14}  {asm:<34}  {'  '.join(notes)}")
+
+        print("-" * 88)
+        rax_u = self.REG[RAX]
+        rax_s = self.to_signed64(rax_u)
+        print(
+            f"Summary: {step_idx} steps | STAT={stat_names[self.STAT]} | "
+            f"PC=0x{self.PC:03x} | %rsp=0x{self.REG[RSP]:x} | %rax=0x{rax_u:x} ({rax_s})"
+        )
+
 
 if __name__ == "__main__":
     sim = Y86Simulator()
-    sim.load_program(sys.stdin)
-    sim.run()
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], "r", encoding="utf-8") as f:
+            prog_listing = sim.load_program(f)
+        sim.run_trace(prog_listing)
+    else:
+        sim.load_program(sys.stdin)
+        sim.run()
